@@ -85,6 +85,7 @@ class SaveVersion:
     device: str
     size_bytes: int
     note: str = ""
+    file: str = ""  # where this version is in cloud storage; empty for sample games
 
 
 @dataclass
@@ -113,6 +114,9 @@ class Game:
     cloud_save_time: datetime | None = None
     cloud_device: str | None = None
     save_size: int = 0
+    cloud_size: int = 0
+    base_hash: str = ""  # SHA-256 of the save after this device's last sync
+    title_id: str = ""  # Switch: typed by the user because the game file doesn't have it
     favorite: bool = False
     versions: list[SaveVersion] = field(default_factory=list)
     demo: bool = False  # sample game: launching and syncing are simulated
@@ -127,15 +131,25 @@ class Game:
 
 @dataclass
 class BackendConfig:
-    kind: str = "folder"  # "folder" or "webdav"
+    kind: str = "r2"  # "r2", "folder" or "webdav" (only R2 works so far)
+    r2_account: str = ""  # account ID, or the full S3 API address
+    r2_bucket: str = ""
+    r2_access_key: str = ""
     folder_path: str = ""
     webdav_url: str = ""
     webdav_user: str = ""
-    # The WebDAV password is never written to config.json; the sync engine
-    # will keep it in Windows Credential Manager.
+    # Passwords and the R2 secret access key are never written to config.json;
+    # storage/credentials.py keeps the R2 one in Windows Credential Manager.
+
+    @property
+    def ready(self) -> bool:
+        """Whether there's enough here to try syncing."""
+        return self.kind == "r2" and all((self.r2_account, self.r2_bucket, self.r2_access_key))
 
     @property
     def description(self) -> str:
+        if self.kind == "r2":
+            return f"Cloudflare R2 · {self.r2_bucket or 'not set'}"
         if self.kind == "webdav":
             return f"WebDAV · {self.webdav_url or 'not set'}"
         return f"Folder · {self.folder_path or 'not set'}"

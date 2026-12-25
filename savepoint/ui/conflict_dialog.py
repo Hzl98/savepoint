@@ -28,7 +28,7 @@ class ConflictDialog(QDialog):
         local = QPushButton(
             f"This PC ({device_name})\nSaved {fmt_time(game.local_save_time)}  ·  {fmt_size(game.save_size)}")
         cloud = QPushButton(
-            f"Cloud copy from {other}\nSaved {fmt_time(game.cloud_save_time)}  ·  {fmt_size(game.save_size)}")
+            f"Cloud copy from {other}\nSaved {fmt_time(game.cloud_save_time)}  ·  {fmt_size(game.cloud_size or game.save_size)}")
         for btn, choice in ((local, KEEP_LOCAL), (cloud, KEEP_CLOUD)):
             btn.setObjectName("Choice")
             btn.clicked.connect(lambda _=False, c=choice: self._pick(c))

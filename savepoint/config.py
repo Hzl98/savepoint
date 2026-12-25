@@ -21,7 +21,7 @@ def default_config() -> AppConfig:
         device_name=platform.node() or "This PC",
         emulators=default_emulators(),
         rom_folders=[r"D:\ROMs"],
-        backend=BackendConfig(kind="webdav", webdav_url="https://nas.local/remote.php/dav/files/me/saves"),
+        backend=BackendConfig(),
     )
 
 

@@ -3,15 +3,18 @@ from __future__ import annotations
 
 import copy
 import re
+import threading
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLineEdit, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QSpinBox,
     QTabWidget, QVBoxLayout, QWidget,
 )
 
-from ..models import PLATFORMS, AppConfig, Emulator
+from ..models import PLATFORMS, AppConfig, BackendConfig, Emulator
+from ..storage import StorageError, create_backend
+from ..storage.credentials import load_secret, save_secret
 from .widgets import label
 
 
@@ -86,7 +89,8 @@ class EmulatorsTab(QWidget):
         form.addRow("Save folder", _path_row(self.save_dir, True, self))
         form.addRow("Save file name", self.pattern)
         form.addRow("", label("How to find a game's save in that folder, e.g. {rom_name}.srm. "
-                              "Use **/{rom_name}.srm if saves are sorted into subfolders.", "Muted", wrap=True))
+                              "Use **/{rom_name}.srm if saves are sorted into subfolders. "
+                              "PPSSPP: {game_id}*  Eden: {title_id}", "Muted", wrap=True))
         form.addRow("Platforms", self.platforms)
         self.form_host = QWidget()
         self.form_host.setLayout(form)
@@ -218,6 +222,8 @@ class LibraryTab(QWidget):
 
 
 class StorageTab(QWidget):
+    _tested = Signal(str)  # error message, empty when it worked
+
     def __init__(self, cfg: AppConfig, parent=None):
         super().__init__(parent)
         self.cfg = cfg
@@ -232,11 +238,25 @@ class StorageTab(QWidget):
         form.addRow("This device's name", self.device)
 
         self.kind = QComboBox()
-        self.kind.addItem("Local or network folder", "folder")
-        self.kind.addItem("WebDAV (Nextcloud, NAS…)", "webdav")
+        self.kind.addItem("Cloudflare R2", "r2")
+        self.kind.addItem("Local or network folder (not built yet)", "folder")
+        self.kind.addItem("WebDAV (not built yet)", "webdav")
         form.addRow("Save storage", self.kind)
         v.addLayout(form)
 
+        self.account = QLineEdit(cfg.backend.r2_account)
+        self.account.setPlaceholderText("Account ID, or the bucket's S3 API address")
+        self.bucket = QLineEdit(cfg.backend.r2_bucket)
+        self.access_key = QLineEdit(cfg.backend.r2_access_key)
+        self.secret = QLineEdit()
+        self.secret.setEchoMode(QLineEdit.Password)
+        form.addRow("Account ID", self.account)
+        form.addRow("Bucket", self.bucket)
+        form.addRow("Access key ID", self.access_key)
+        form.addRow("Secret access key", self.secret)
+        self.r2_help = label("In the Cloudflare dashboard, open R2 → Manage API tokens and create a token with "
+                             "Object Read & Write permission for this bucket only.", "Muted", wrap=True)
+        form.addRow("", self.r2_help)
         self.folder = QLineEdit(cfg.backend.folder_path)
         self.folder.setPlaceholderText(r"e.g. \\NAS\saves or a Google Drive / OneDrive folder")
         self.folder_row = _path_row(self.folder, True, self)
@@ -252,10 +272,13 @@ class StorageTab(QWidget):
         form.addRow("Password", self.password)
         self.form = form
 
-        test = QPushButton("Test connection")
-        test.clicked.connect(lambda: QMessageBox.information(
-            self, "Test connection", "Connection testing arrives with the sync engine."))
-        v.addWidget(test, 0, Qt.AlignLeft)
+        self.test_btn = QPushButton("Test connection")
+        self.test_btn.clicked.connect(self._test)
+        self._tested.connect(self._show_test_result)
+        v.addWidget(self.test_btn, 0, Qt.AlignLeft)
+        self.test_result = label("", wrap=True)
+        self.test_result.hide()
+        v.addWidget(self.test_result)
 
         v.addSpacing(8)
         v.addWidget(label("SYNC", "SectionTitle"))
@@ -277,21 +300,77 @@ class StorageTab(QWidget):
         v.addStretch(1)
 
         self.kind.currentIndexChanged.connect(self._show_backend_fields)
-        self.kind.setCurrentIndex(1 if cfg.backend.kind == "webdav" else 0)
+        self.kind.setCurrentIndex(max(0, self.kind.findData(cfg.backend.kind)))
         self._show_backend_fields()
+        self.access_key.editingFinished.connect(self._show_secret_hint)
+        self._show_secret_hint()
 
     def _show_backend_fields(self, *_):
-        webdav = self.kind.currentData() == "webdav"
-        self.form.setRowVisible(self.folder_row, not webdav)
+        kind = self.kind.currentData()
+        for w in (self.account, self.bucket, self.access_key, self.secret, self.r2_help):
+            self.form.setRowVisible(w, kind == "r2")
+        self.form.setRowVisible(self.folder_row, kind == "folder")
         for w in (self.url, self.user, self.password):
-            self.form.setRowVisible(w, webdav)
+            self.form.setRowVisible(w, kind == "webdav")
+        self.test_btn.setVisible(kind == "r2")
+        self.test_result.hide()
+
+    def _show_secret_hint(self) -> None:
+        try:
+            saved = load_secret(self.access_key.text().strip())
+        except StorageError:
+            saved = None
+        self.secret.setPlaceholderText("Saved. Leave empty to keep it" if saved
+                                       else "Will be kept in Windows Credential Manager")
+
+    def _backend_from_fields(self) -> BackendConfig:
+        return BackendConfig(
+            kind=self.kind.currentData(),
+            r2_account=self.account.text().strip(), r2_bucket=self.bucket.text().strip(),
+            r2_access_key=self.access_key.text().strip(),
+            folder_path=self.folder.text().strip(),
+            webdav_url=self.url.text().strip(), webdav_user=self.user.text().strip())
+
+    def _test(self) -> None:
+        backend, secret = self._backend_from_fields(), self.secret.text().strip()
+        self.test_btn.setEnabled(False)
+        self.test_result.setStyleSheet("")
+        self.test_result.setText("Testing…")
+        self.test_result.show()
+
+        def work() -> None:
+            error = ""
+            try:
+                create_backend(backend, secret).test()
+            except StorageError as exc:
+                error = str(exc)
+            except Exception as exc:
+                error = f"Unexpected problem: {type(exc).__name__}: {exc}"
+            try:
+                self._tested.emit(error)
+            except RuntimeError:
+                pass  # Settings was closed meanwhile
+
+        threading.Thread(target=work, name="savepoint-test", daemon=True).start()
+
+    def _show_test_result(self, error: str) -> None:
+        self.test_btn.setEnabled(True)
+        self.test_result.setStyleSheet(f"color: {'#FF5C7A' if error else '#3DD68C'};")
+        self.test_result.setText(error or "Connected. Savepoint can read, write and delete saves in this bucket.")
+        self.test_result.show()
+
+    def store_secret(self) -> None:
+        """Raises StorageError."""
+        secret, access_key = self.secret.text().strip(), self.access_key.text().strip()
+        if self.kind.currentData() != "r2" or not secret:
+            return
+        if not access_key:
+            raise StorageError("Enter the access key ID that belongs to the secret access key.")
+        save_secret(access_key, secret)
 
     def store(self) -> None:
         self.cfg.device_name = self.device.text().strip() or "This PC"
-        self.cfg.backend.kind = self.kind.currentData()
-        self.cfg.backend.folder_path = self.folder.text().strip()
-        self.cfg.backend.webdav_url = self.url.text().strip()
-        self.cfg.backend.webdav_user = self.user.text().strip()
+        self.cfg.backend = self._backend_from_fields()
         self.cfg.sync_before_launch = self.before.isChecked()
         self.cfg.sync_after_close = self.after.isChecked()
         self.cfg.keep_versions = self.keep.value()
@@ -303,7 +382,7 @@ class SettingsDialog(QDialog):
     def __init__(self, cfg: AppConfig, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Settings")
-        self.resize(760, 560)
+        self.resize(760, 640)
         self.result_config = copy.deepcopy(cfg)
 
         v = QVBoxLayout(self)
@@ -336,4 +415,9 @@ class SettingsDialog(QDialog):
                 slug = re.sub(r"[^a-z0-9]+", "", e.name.lower())
                 if slug and all(o.id != slug for o in self.result_config.emulators):
                     e.id = slug
+        try:
+            self.storage.store_secret()
+        except StorageError as exc:
+            QMessageBox.warning(self, "Couldn't save the secret access key", str(exc))
+            return
         self.accept()

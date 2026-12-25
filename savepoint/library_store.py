@@ -26,6 +26,7 @@ EXTENSIONS: dict[str, list[str]] = {
     ".cso": ["psp"],
     ".pbp": ["psp", "ps1"],
     ".iso": ["psp", "gc", "ps1"],
+    ".nsp": ["switch"], ".nsz": ["switch"], ".xci": ["switch"],
 }
 
 DEFAULT_CORES = {
@@ -70,8 +71,10 @@ def _decode(d: dict) -> Game:
         last_played=_dt(d.get("last_played")), playtime_minutes=int(d.get("playtime_minutes", 0)),
         local_save_time=_dt(d.get("local_save_time")), cloud_save_time=_dt(d.get("cloud_save_time")),
         cloud_device=d.get("cloud_device"), save_size=int(d.get("save_size", 0)),
-        favorite=bool(d.get("favorite", False)),
-        versions=[SaveVersion(_dt(v["timestamp"]), v["device"], int(v["size_bytes"]), v.get("note", ""))
+        cloud_size=int(d.get("cloud_size", 0)), base_hash=d.get("base_hash", ""),
+        title_id=d.get("title_id", ""), favorite=bool(d.get("favorite", False)),
+        versions=[SaveVersion(_dt(v["timestamp"]), v["device"], int(v["size_bytes"]), v.get("note", ""),
+                              v.get("file", ""))
                   for v in d.get("versions", [])],
     )
 

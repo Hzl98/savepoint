@@ -15,6 +15,7 @@ from ..config import load_config, save_config
 from ..library_store import load_library, save_library
 from ..mock_data import sample_games
 from ..models import PLATFORMS, Game, SaveVersion, SyncState, fmt_playtime, fmt_time
+from ..saves import save_root, why_not_found
 from ..services import DOWNLOAD, UPLOAD, LauncherService, SessionResult
 from .add_game_dialog import AddGameDialog
 from .conflict_dialog import KEEP_LOCAL, ConflictDialog
@@ -174,6 +175,8 @@ class MainWindow(QMainWindow):
         s.session_started.connect(self._on_session_started)
         s.session_ended.connect(self._on_session_ended)
         s.launch_failed.connect(self._on_launch_failed)
+        s.conflict_found.connect(self._on_conflict_found)
+        s.launch_sync_failed.connect(self._on_launch_sync_failed)
 
     # ------------------------------------------------------------ helpers
     def _all_games(self) -> list[Game]:
@@ -268,6 +271,9 @@ class MainWindow(QMainWindow):
         if self.service.is_busy_with(game):
             self._say(f"{game.title} is still syncing. It can start when that finishes.")
             return
+        if self.service.launch_pending:
+            self._say("Another game is about to start.")
+            return
         emu = self.config.emulator(game.emulator_id)
         if emu is None:
             QMessageBox.warning(self, "No emulator", "Choose an emulator for this game in Settings → Emulators.")
@@ -278,7 +284,7 @@ class MainWindow(QMainWindow):
             pre = self._ask_conflict(game)
             if pre is None:
                 return
-        elif game.sync_state == SyncState.CLOUD_NEWER and self.config.sync_before_launch:
+        elif game.demo and game.sync_state == SyncState.CLOUD_NEWER and self.config.sync_before_launch:
             pre = DOWNLOAD
         self.service.launch(game, pre)
 
@@ -288,6 +294,13 @@ class MainWindow(QMainWindow):
             direction = self._ask_conflict(game)
             if direction:
                 self.service.queue_sync(game, direction)
+        elif not game.demo:
+            if not self.config.backend.ready:
+                self._say("Storage isn't connected yet. Set it up in Settings → Storage & sync.")
+            elif not self.service.can_sync(game):
+                self._say(self._no_save_location(game))
+            else:
+                self.service.queue_sync(game, ask=True)
         elif state == SyncState.CLOUD_NEWER:
             self.service.queue_sync(game, DOWNLOAD)
         elif state in (SyncState.LOCAL_NEWER, SyncState.ERROR):
@@ -298,24 +311,35 @@ class MainWindow(QMainWindow):
             self._say(f"{game.title} is already up to date.")
 
     def sync_all(self) -> None:
-        queued = conflicts = 0
-        waiting = sum(1 for g in self.user_games if g.sync_state == SyncState.LOCAL_NEWER)
+        queued = conflicts = skipped = 0
+        ready = self.config.backend.ready
         for g in self.games:
-            if g is self.service.playing or not g.demo:
+            if g is self.service.playing:
                 continue
-            if g.sync_state in (SyncState.LOCAL_NEWER, SyncState.ERROR):
+            if g.sync_state == SyncState.CONFLICT:
+                conflicts += 1
+            elif not g.demo:
+                if ready and self.service.can_sync(g):
+                    self.service.queue_sync(g)
+                    queued += 1
+                else:
+                    skipped += 1
+            elif g.sync_state in (SyncState.LOCAL_NEWER, SyncState.ERROR):
                 self.service.queue_sync(g, UPLOAD)
                 queued += 1
             elif g.sync_state == SyncState.CLOUD_NEWER:
                 self.service.queue_sync(g, DOWNLOAD)
                 queued += 1
-            elif g.sync_state == SyncState.CONFLICT:
-                conflicts += 1
-        msg = f"Syncing {queued} game{'s' if queued != 1 else ''}." if queued else "Everything is up to date."
+        if queued:
+            msg = f"Syncing {queued} game{'s' if queued != 1 else ''}."
+        else:
+            msg = "Nothing to sync." if skipped else "Everything is up to date."
         if conflicts:
             msg += f" {conflicts} conflict{'s' if conflicts != 1 else ''} need{'s' if conflicts == 1 else ''} your choice."
-        if waiting:
-            msg += f" {waiting} of your games will upload once storage is connected."
+        if skipped and not ready:
+            msg += " Set up storage in Settings to sync your games."
+        elif skipped:
+            msg += f" Skipped {skipped}: press Sync now on {'it' if skipped == 1 else 'each'} to see why."
         self._say(msg)
 
     def restore(self, game: Game, version: SaveVersion) -> None:
@@ -325,6 +349,9 @@ class MainWindow(QMainWindow):
             "Your current save will stay in history, and the restored one will be uploaded to your other devices.")
         if answer != QMessageBox.Yes:
             return
+        if not game.demo:
+            self.service.restore(game, version)
+            return
         game.local_save_time = datetime.now().replace(microsecond=0)
         game.sync_state = SyncState.LOCAL_NEWER
         self._refresh(game)
@@ -332,7 +359,7 @@ class MainWindow(QMainWindow):
 
     def open_save_folder(self, game: Game) -> None:
         emu = self.config.emulator(game.emulator_id)
-        path = os.path.expandvars(emu.save_dir) if emu else ""
+        path = str(save_root(emu.save_dir)[0]) if emu and emu.save_dir else ""
         if path and os.path.isdir(path):
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
         else:
@@ -349,7 +376,7 @@ class MainWindow(QMainWindow):
             return
         samples_changed = dlg.result_config.show_samples != self.config.show_samples
         self.config = dlg.result_config
-        self.service.config = self.config
+        self.service.set_config(self.config)
         try:
             save_config(self.config)
             self._say("Settings saved.")
@@ -365,8 +392,10 @@ class MainWindow(QMainWindow):
 
     # ----------------------------------------------------- service events
     def _on_sync_started(self, game: Game, direction: str) -> None:
-        verb = "Uploading" if direction == UPLOAD else "Downloading"
+        verb = {UPLOAD: "Uploading", DOWNLOAD: "Downloading"}.get(direction, "Syncing")
         self._say(f"{verb} save for {game.title}…")
+        # Saves are small, so real syncs show a busy bar instead of a percentage.
+        self.progress.setRange(0, 100 if game.demo else 0)
         self.progress.setValue(0)
         self.progress.show()
         self._refresh(game)
@@ -382,6 +411,8 @@ class MainWindow(QMainWindow):
         if game.demo:
             tail = "Your save will upload when you close the game." if self.config.sync_after_close \
                 else "Automatic upload is off."
+        elif self.config.sync_after_close and self.service.can_sync(game):
+            tail = f"Your save will upload when you close {name}."
         else:
             tail = f"Savepoint will check your save when you close {name}."
         self.banner_text.setText(
@@ -404,11 +435,11 @@ class MainWindow(QMainWindow):
             return
         played = fmt_playtime(round(result.seconds / 60)) if result.seconds >= 60 else "under a minute"
         if result.save is None:
-            emu = self.config.emulator(game.emulator_id)
-            save = (f"Couldn't check the save: set the save folder and save file name for "
-                    f"{emu.name if emu else 'its emulator'} in Settings.")
+            save = self._no_save_location(game)
         elif result.save.changed:
-            save = "Save updated." if game.demo else "Save updated. It stays on this PC until storage is connected."
+            save = "Save updated."
+            if not self.config.backend.ready and not game.demo:
+                save += " It stays on this PC until storage is connected."
         else:
             save = "No save changes."
         self._say(f"{game.title} closed after {played}. {save}")
@@ -416,6 +447,27 @@ class MainWindow(QMainWindow):
     def _on_launch_failed(self, game: Game, message: str) -> None:
         QMessageBox.warning(self, f"Couldn't start {game.title}", message)
         self._say(f"Couldn't start {game.title}.")
+
+    def _no_save_location(self, game: Game) -> str:
+        emu = self.config.emulator(game.emulator_id)
+        return f"Couldn't check the save. {why_not_found(game, emu) if emu else 'This game has no emulator.'}"
+
+    def _on_conflict_found(self, game: Game, launching: bool) -> None:
+        choice = self._ask_conflict(game)
+        if choice is None:
+            return
+        if launching:
+            self.service.launch(game, choice)
+        else:
+            self.service.queue_sync(game, choice)
+
+    def _on_launch_sync_failed(self, game: Game, message: str) -> None:
+        answer = QMessageBox.question(
+            self, "Couldn't check for a newer save",
+            f"{message}\n\nPlay {game.title} with the save on this PC? If another device has a newer one, "
+            "you'll choose which to keep at the next sync.")
+        if answer == QMessageBox.Yes:
+            self.service.launch(game, skip_sync=True)
 
     # -------------------------------------------------------- your games
     def add_game(self) -> None:
@@ -436,9 +488,12 @@ class MainWindow(QMainWindow):
     def remove_game(self, game: Game) -> None:
         if game.demo or self.service.playing is game:
             return
+        if self.service.is_busy_with(game):
+            self._say(f"{game.title} is still syncing. You can remove it when that finishes.")
+            return
         answer = QMessageBox.question(
             self, "Remove game",
-            f"Remove {game.title} from your library?\n\nThe game file and its saves aren't deleted.")
+            f"Remove {game.title} from your library?\n\nThe game file and its saves (here and in the cloud) aren't deleted.")
         if answer != QMessageBox.Yes:
             return
         self.user_games.remove(game)
@@ -458,4 +513,6 @@ class MainWindow(QMainWindow):
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
+        self.hide()
+        self.service.shutdown()  # finish an upload that's under way
         event.accept()

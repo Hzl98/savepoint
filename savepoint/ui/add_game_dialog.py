@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QMessageBox, QPushButton, QVBoxLayout, QWidget,
 )
 
+from ..game_ids import GameIdError, game_id, parse_title_id
 from ..launch import placeholders
 from ..library_store import DEFAULT_CORES, EXTENSIONS, new_game_id, title_from_file
 from ..models import PLATFORMS, AppConfig, Game
@@ -67,6 +68,13 @@ class AddGameDialog(QDialog):
         self.core_note = label("The core's file name without _libretro.dll, as in RetroArch's cores folder.",
                                "Muted", wrap=True)
         form.addRow("", self.core_note)
+
+        self.title_id = QLineEdit()
+        self.title_id.setPlaceholderText("e.g. 0100A9400C9C2000")
+        form.addRow("Title ID", self.title_id)
+        self.title_id_note = label("", "Muted", wrap=True)
+        form.addRow("", self.title_id_note)
+        self._detected_id = ""
         self.form = form
         v.addLayout(form)
 
@@ -81,6 +89,7 @@ class AddGameDialog(QDialog):
         self.rom.editingFinished.connect(lambda: self._on_rom(self.rom.text()))
         self.platform.currentIndexChanged.connect(self._fill_emulators)
         self.emulator.currentIndexChanged.connect(self._update_core)
+        self.emulator.currentIndexChanged.connect(self._update_title_id)
         self._fill_emulators()
 
     # ------------------------------------------------------------------
@@ -103,6 +112,7 @@ class AddGameDialog(QDialog):
         guesses = EXTENSIONS.get(Path(path).suffix.lower())
         if guesses:
             self.platform.setCurrentIndex(self.platform.findData(guesses[0]))
+        self._update_title_id()
 
     def _fill_emulators(self, *_):
         pid = self.platform.currentData()
@@ -122,6 +132,35 @@ class AddGameDialog(QDialog):
         self.form.setRowVisible(self.emu_note, bool(self.emu_note.text()))
         self.core.clear()  # pick the default core for the new platform
         self._update_core()
+        self._update_title_id()
+
+    def _needs_title_id(self) -> bool:
+        emu = self.cfg.emulator(self.emulator.currentData() or "")
+        return (emu is not None and self.platform.currentData() == "switch"
+                and "title_id" in placeholders(emu.save_pattern))
+
+    def _update_title_id(self, *_):
+        needs = self._needs_title_id()
+        self.form.setRowVisible(self.title_id, needs)
+        self.form.setRowVisible(self.title_id_note, needs)
+        if not needs:
+            return
+        rom, detected = self.rom.text().strip(), ""
+        if rom:
+            try:
+                detected = game_id("switch", Path(rom))
+            except GameIdError:
+                pass
+        if self.title_id.text().strip() == self._detected_id:  # don't replace what the user typed
+            self.title_id.setText(detected)
+        self._detected_id = detected
+        if detected:
+            self.title_id_note.setText("Read from the game file or its name.")
+        elif rom:
+            self.title_id_note.setText("This file doesn't contain its title ID. Enter it so Savepoint can find the "
+                                       "save. In Eden's game list, right-click the game to copy its title ID.")
+        else:
+            self.title_id_note.setText("Filled in when you choose the game file.")
 
     def _update_core(self, *_):
         emu = self.cfg.emulator(self.emulator.currentData() or "")
@@ -147,6 +186,12 @@ class AddGameDialog(QDialog):
         if "core" in placeholders(emu.args) and not core:
             QMessageBox.warning(self, "Add game", f"{emu.name} needs a core for this game.")
             return
+        typed = self.title_id.text().strip() if self._needs_title_id() else ""
+        title_id = parse_title_id(typed) if typed else ""
+        if title_id is None:
+            QMessageBox.warning(self, "Add game", "A title ID has 16 characters (0–9, A–F) and starts with 01, "
+                                "like 0100A9400C9C2000.\n\nCorrect it, or leave it empty to play without syncing.")
+            return
         self.game = Game(
             id=new_game_id(),
             title=self.title.text().strip() or title_from_file(rom),
@@ -154,5 +199,6 @@ class AddGameDialog(QDialog):
             rom_path=rom,
             emulator_id=emu.id,
             core=core,
+            title_id="" if title_id == self._detected_id else title_id,
         )
         self.accept()
